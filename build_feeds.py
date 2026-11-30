@@ -250,16 +250,30 @@ def parse_links(soup, url, opts=None):
     return _anchor_items(soup.find_all("a", href=True), url, 20, silent_after=100,
                          ext_only=(opts or {}).get("ext") == "1")
 
+COMMENT_HREF = re.compile(r"#comment-?\d+|#c-?\d+|[?&](?:comment|cid)=\d+|/comment-?\d+(?:/|$)|#div-comment-\d+", re.I)
+
 def parse_comments(soup, url, opts=None):
+    """One item per INDIVIDUAL comment (permalink has a comment id). Never falls back to article links."""
     out, seen = [], set()
-    for a in soup.find_all("a", href=re.compile("#comment|/comment-page|\\?replytocom")):
+    for a in soup.find_all("a", href=COMMENT_HREF):
         link = urljoin(url, a["href"])
         if link in seen: continue
-        box = a.find_parent(["li", "article", "tr", "div"]) or a
+        box = a
+        for _ in range(6):                      # climb until the box holds a real comment body
+            par = box.find_parent(["li", "article", "tr", "div", "p"])
+            if not par: break
+            box = par
+            if len(clean(box.get_text(" "))) >= 60: break
         text = clean(box.get_text(" "))
-        if len(text) < 15: continue
-        seen.add(link); out.append(item(text[:90], link, text[:400], None, norm_host(url)))
-    return out or parse_links(soup, url, opts)
+        if len(text) < 25: continue
+        text = re.sub(r"\b(Reply|Agree|Disagree|Thanks|LOL|Troll|Insightful|Funny|Share|Permalink|Report)\b\s*", "", text)
+        seen.add(link); out.append(item(text[:100], link, text[:600], None, norm_host(url)))
+    if not out:                                  # save what we saw so the page layout can be inspected
+        try:
+            os.makedirs(f"{OUT}/debug", exist_ok=True)
+            open(f"{OUT}/debug/{slug(url)}.txt", "w", encoding="utf-8").write(str(soup)[:40000])
+        except Exception: pass
+    return out
 
 def parse_scrape(soup, url, opts=None):
     heads = [a for h in soup.find_all(["h1", "h2", "h3", "h4", "article"]) for a in h.find_all("a", href=True)]
@@ -377,12 +391,13 @@ def process_site(site, spec):
 
 def main():
     os.makedirs(FEEDS, exist_ok=True)
-    master, outlines, report = [], [], []
+    master, outlines, report, newest = [], [], [], []
     for site, spec in read_sites():
         print("->", site)
         try: items, how = process_site(site, spec)
         except Exception as ex: items, how = [], f"ERROR {ex}"
         report.append((site, how, len(items)))
+        newest.append(max((i["date"] for i in items), default=None))
         if not items: continue
         try: name = clean(soup_of(site).title.string)[:80]
         except Exception: name = norm_host(site)
@@ -391,8 +406,10 @@ def main():
         outlines.append((name, url, site))
         for i in items:
             if not_article(i["link"]): continue
-            tag = i.get("source") or norm_host(site)
-            master.append(dict(i, title=f"[{tag}] {i['title']}"))
+            listed = norm_host(site); origin = i.get("source") or listed
+            tag = origin if origin == listed else f"{origin} via {listed}"
+            master.append(dict(i, title=f"[{tag}] {i['title']}",
+                               summary=f"Listed on: {listed}. " + (i.get("summary") or i["title"])))
     seen, uniq = set(), []
     for i in sorted(master, key=lambda i: i["date"], reverse=True):
         if i["link"] not in seen: seen.add(i["link"]); uniq.append(i)
@@ -404,8 +421,23 @@ def main():
             f.write(f'<outline type="rss" text="{n}" title="{n}" xmlUrl="{u}" htmlUrl="{h}"/>')
         f.write("</body></opml>")
     with open(f"{OUT}/index.html", "w") as f:
-        f.write("<h1>Feeds</h1><p><a href='master.xml'>master.xml</a> | <a href='feeds.opml'>feeds.opml</a></p><ul>")
+        f.write("<h1>Feeds</h1><p><a href='master.xml'>master.xml</a> | <a href='feeds.opml'>feeds.opml</a> | <a href='status.html'>status</a></p><ul>")
         f.writelines(f"<li><a href='{u}'>{n}</a></li>" for n, u, _ in outlines); f.write("</ul>")
+    rows = []
+    for (site, how, n), nw in zip(report, newest):
+        try: age = (NOW - nw).total_seconds() / 3600 if nw else None
+        except Exception: age = None
+        ok = n > 0 and not how.startswith(("FAILED", "ERROR"))
+        flag = "FAILED" if not ok else ("quiet 48h+" if age is not None and age > 48 else "OK")
+        color = {"OK": "#d4f7d4", "FAILED": "#f9c9c9"}.get(flag, "#fff2c2")
+        when = nw.strftime("%Y-%m-%d %H:%M UTC") if nw else "-"
+        rows.append(f"<tr style='background:{color}'><td>{flag}</td><td><a href='{site}'>{norm_host(site)}</a></td>"
+                    f"<td>{how[:40]}</td><td>{n}</td><td>{when}</td></tr>")
+    with open(f"{OUT}/status.html", "w", encoding="utf-8") as f:
+        f.write("<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                f"<h1>Feed status</h1><p>Built {NOW:%Y-%m-%d %H:%M} UTC. 'Newest item' is the last time something new appeared from that site.</p>"
+                "<table border=1 cellpadding=5 style='border-collapse:collapse'><tr><th>Status</th><th>Site</th><th>Mode</th><th>Items</th><th>Newest item</th></tr>"
+                + "".join(rows) + "</table>")
     json.dump(state, open(STATE_F, "w"))
     print("\nSUMMARY"); [print(f"{n:>4} items  {h[:40]:40} {s}") for s, h, n in report]
 
