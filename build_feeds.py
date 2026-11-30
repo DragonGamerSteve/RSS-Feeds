@@ -36,7 +36,7 @@ def get(url):
     return requests.get(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}, timeout=25)
 
 def soup_of(url):
-    return BeautifulSoup(get(url).text, "lxml")
+    return BeautifulSoup(get(url).content, "lxml")
 
 def norm_host(u):
     return urlparse(u).netloc.lower().replace("www.", "")
@@ -62,7 +62,14 @@ def rel_to_dt(text):
     return NOW - dt.timedelta(seconds=n * UNITS[m.group(2).lower()])
 
 JUNK = re.compile(r"banner|300x250|750x90|115x150|advertis|click here|more\.\.\.|^more$|donate|order now|"
-                  r"listen live|homepage|disclaimer|^search|privacy policy|terms of|log ?in|sign ?up|subscribe", re.I)
+                  r"listen live|homepage|disclaimer|^search|privacy policy|terms of|log ?in|sign ?up|subscribe|"
+                  r"terms, conditions|^[•\s]*[\d,]+ words|\bmobile$|creative commons|reply$", re.I)
+
+def not_article(link):
+    p = urlparse(link)
+    if "creativecommons.org" in p.netloc: return True
+    segs = [x for x in p.path.split("/") if x]
+    return not p.query and len(segs) <= 1 and (not segs or "." not in segs[-1])
 
 def good_title(t, minlen):
     return len(t) >= minlen and not t.lower().startswith("http") and not JUNK.search(t)
@@ -217,6 +224,7 @@ def _anchor_items(anchors, url, minlen, silent_after=None, silent_all=False, ext
         t = clean(a.get_text(" "))
         if not link.startswith("http") or not good_title(t, minlen) or link in seen: continue
         if link.rstrip("/") == url.rstrip("/"): continue
+        if not_article(link): continue
         if ext_only and norm_host(link) == host: continue
         seen.add(link)
         out.append(item(t, link, "", None, norm_host(link),
@@ -345,7 +353,7 @@ def write_feed(path, title, link, desc, items, self_url):
     for it in reversed(items):
         fe = fg.add_entry(); fe.id(it["link"]); fe.guid(it["link"], permalink=True)
         fe.title(it["title"] or it["link"]); fe.link(href=it["link"])
-        fe.description((f"[{it['source']}] " if it.get("source") else "") + (it.get("summary") or it["title"]))
+        fe.description(it.get("summary") or it["title"])
         fe.pubDate(it["date"])
         if re.search(r"\.(mp3|m4a)(\?|$)", it["link"], re.I): fe.enclosure(it["link"], "0", "audio/mpeg")
     fg.rss_file(path, pretty=True)
@@ -382,6 +390,7 @@ def main():
         write_feed(f"{FEEDS}/{s}.xml", name, site, f"Auto-generated feed for {site}", items, url)
         outlines.append((name, url, site))
         for i in items:
+            if not_article(i["link"]): continue
             tag = i.get("source") or norm_host(site)
             master.append(dict(i, title=f"[{tag}] {i['title']}"))
     seen, uniq = set(), []
